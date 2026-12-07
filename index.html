@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Compteur de vitesse GPS</title>
+<style>
+  /* Fond sombre, tout centré */
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    min-height: 100vh;
+    background: #0b0f14;
+    color: #e8f1f8;
+    font-family: system-ui, sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 24px;
+    padding: 20px;
+  }
+  /* Grand cadran circulaire */
+  .cadran {
+    width: min(80vw, 320px);
+    aspect-ratio: 1;
+    border-radius: 50%;
+    border: 8px solid #1f6feb;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 0 40px rgba(31, 111, 235, .35);
+  }
+  #vitesse {
+    font-size: clamp(64px, 22vw, 110px);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums; /* chiffres de même largeur : pas de saut */
+  }
+  .unite { font-size: 22px; opacity: .7; }
+  .stats { display: flex; gap: 24px; text-align: center; }
+  .stats div span { display: block; font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .stats div small { opacity: .6; }
+  #etat { font-size: 14px; opacity: .8; text-align: center; max-width: 320px; }
+  button {
+    background: #1f6feb; color: #fff; border: 0;
+    padding: 12px 24px; border-radius: 10px; font-size: 16px;
+  }
+</style>
+</head>
+<body>
+
+  <div class="cadran">
+    <div id="vitesse">0</div>
+    <div class="unite">km/h</div>
+  </div>
+
+  <div class="stats">
+    <div><span id="max">0</span><small>Max (km/h)</small></div>
+    <div><span id="moy">0</span><small>Moyenne (km/h)</small></div>
+    <div><span id="dist">0.00</span><small>Distance (km)</small></div>
+  </div>
+
+  <p id="etat">Appuie sur « Démarrer » puis autorise la localisation.</p>
+  <button id="btn">Démarrer</button>
+
+<script>
+  // ---------- 1. Récupération des éléments de la page ----------
+  const elVitesse = document.getElementById("vitesse");
+  const elMax     = document.getElementById("max");
+  const elMoy     = document.getElementById("moy");
+  const elDist    = document.getElementById("dist");
+  const elEtat    = document.getElementById("etat");
+  const btn       = document.getElementById("btn");
+
+  // ---------- 2. Variables d'état ----------
+  let vitesseGPS     = 0;   // dernière vitesse reçue du GPS (km/h)
+  let vitesseAffichee = 0;  // vitesse lissée affichée à l'écran (km/h)
+  let vitesseMax     = 0;
+  let distanceTotale = 0;   // en mètres
+  let dernierPoint   = null; // dernier {lat, lon, temps} pour le calcul de secours
+  let debut          = null; // heure de départ pour la moyenne
+  let watchId        = null; // identifiant du suivi GPS
+
+  // ---------- 3. Distance entre 2 points GPS (formule de Haversine) ----------
+  function distanceMetres(lat1, lon1, lat2, lon2) {
+    const R = 6371000;                         // rayon de la Terre en mètres
+    const rad = d => d * Math.PI / 180;        // degrés -> radians
+    const dLat = rad(lat2 - lat1);
+    const dLon = rad(lon2 - lon1);
+    const a = Math.sin(dLat / 2) ** 2 +
+              Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(dLon / 2) ** 2;
+    return 2 * R * Math.asin(Math.sqrt(a));
+  }
+
+  // ---------- 4. Appelée à chaque nouvelle position GPS ----------
+  function surPosition(pos) {
+    const { latitude, longitude, speed, accuracy } = pos.coords;
+    const maintenant = pos.timestamp;
+
+    if (!debut) debut = maintenant;
+
+    // Calcul de la distance parcourue depuis le dernier point
+    let dMetres = 0, dtSec = 0;
+    if (dernierPoint) {
+      dMetres = distanceMetres(dernierPoint.lat, dernierPoint.lon, latitude, longitude);
+      dtSec   = (maintenant - dernierPoint.temps) / 1000;
+    }
+
+    // Vitesse : on préfère celle du GPS (speed, en m/s). Sinon on la calcule : distance / temps.
+    if (speed !== null && !isNaN(speed)) {
+      vitesseGPS = speed * 3.6;                 // m/s -> km/h
+    } else if (dtSec > 0) {
+      vitesseGPS = (dMetres / dtSec) * 3.6;
+    }
+
+    // On ignore le bruit GPS quand on est quasi à l'arrêt (< 1 km/h)
+    if (vitesseGPS < 1) vitesseGPS = 0;
+    else if (dernierPoint && accuracy < 50) distanceTotale += dMetres;
+
+    if (vitesseGPS > vitesseMax) vitesseMax = vitesseGPS;
+
+    dernierPoint = { lat: latitude, lon: longitude, temps: maintenant };
+    elEtat.textContent = "GPS actif · précision ±" + Math.round(accuracy) + " m";
+  }
+
+  // ---------- 5. Gestion des erreurs ----------
+  function surErreur(err) {
+    const messages = {
+      1: "Localisation refusée. Autorise-la dans les réglages du navigateur.",
+      2: "Position indisponible. Va à l'extérieur, le signal GPS est faible.",
+      3: "Délai dépassé en attendant le GPS."
+    };
+    elEtat.textContent = messages[err.code] || "Erreur GPS.";
+  }
+
+  // ---------- 6. Boucle d'affichage toutes les 10 ms ----------
+  // Le GPS donne ~1 mesure par seconde. Toutes les 10 ms, on rapproche
+  // doucement la vitesse affichée de la dernière vitesse GPS (lissage).
+  // Cela rend l'affichage fluide, mais ne crée pas de nouvelles données.
+  setInterval(() => {
+    vitesseAffichee += (vitesseGPS - vitesseAffichee) * 0.05;
+    if (Math.abs(vitesseGPS - vitesseAffichee) < 0.05) vitesseAffichee = vitesseGPS;
+
+    elVitesse.textContent = Math.round(vitesseAffichee);
+    elMax.textContent     = Math.round(vitesseMax);
+    elDist.textContent    = (distanceTotale / 1000).toFixed(2);
+
+    // Moyenne = distance totale / temps écoulé
+    if (debut) {
+      const heures = (Date.now() - debut) / 3600000;
+      elMoy.textContent = heures > 0 ? Math.round((distanceTotale / 1000) / heures) : 0;
+    }
+  }, 10);
+
+  // ---------- 7. Bouton Démarrer / Arrêter ----------
+  btn.addEventListener("click", () => {
+    if (watchId !== null) {                        // déjà actif : on arrête
+      navigator.geolocation.clearWatch(watchId);
+      watchId = null;
+      btn.textContent = "Démarrer";
+      elEtat.textContent = "Suivi arrêté.";
+      return;
+    }
+    if (!("geolocation" in navigator)) {
+      elEtat.textContent = "Ce navigateur ne gère pas la géolocalisation.";
+      return;
+    }
+    // Réinitialisation
+    vitesseGPS = vitesseAffichee = vitesseMax = distanceTotale = 0;
+    dernierPoint = null; debut = null;
+
+    elEtat.textContent = "Recherche du signal GPS…";
+    btn.textContent = "Arrêter";
+
+    // watchPosition appelle surPosition à chaque nouvelle position
+    watchId = navigator.geolocation.watchPosition(surPosition, surErreur, {
+      enableHighAccuracy: true, // utilise le vrai GPS
+      maximumAge: 0,            // pas de position en cache
+      timeout: 10000
+    });
+  });
+</script>
+</body>
+</html>
